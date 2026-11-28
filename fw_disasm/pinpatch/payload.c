@@ -12,13 +12,23 @@
  *   0x0802819A  key_scan() -> ladder index, sets the group flags
  *   0x080294F8  adc/keys init (ADC1+ADC2 clock, calibration, key mutex)
  *
- * Drawing goes straight to the panel (no stack tiles): the UI task stack is
- * about 1 KB, and 256-byte buffers were enough to fault before the first
- * pixel.  Colour writes use the same sequence as the firmware's own
- * display_fill_rect, including the PC2 wrap.
+ * Drawing goes through the stock display entry points: a byte written straight
+ * into the panel registers (an earlier attempt) did not put anything on the
+ * screen on the real radio, so only the proven path is used here.  Speed comes
+ * from the number of calls instead: a whole string is drawn in one window
+ * (13 window setups per line became one) and the star row is repainted
+ * without a black clear, which also removes the blinking.
  *
  * Keys (recovered key tables): 0..9 digits, 10 = MENU (confirm),
  * 11/12 = UP/DOWN, 13 = AB (backspace), 14 = '*', 15 = '#'.
+ *
+ * key_scan() checks the arm byte 0x20005165 on entry: when it is 1, the
+ * function does not read the ADC ladder at all, but synthesises an UP (1) or
+ * DOWN (2) event for the rotary/PTT line (that byte is set by FUN_0802D49A on
+ * every edge of the line).  Polling the scan in a loop therefore produced
+ * phantom UP/DOWN presses - and a phantom press opens the boot screen.
+ * key_code() clears the arm byte before the scan, so the scan always reads the
+ * real ladder and the phantom event never reaches the gate.
  */
 
 typedef unsigned char  u8;
@@ -54,6 +64,7 @@ typedef void (*adcinit_fn)(void);
 #define FLAG_A (*(volatile u8 *)0x20005160u)
 #define FLAG_B (*(volatile u8 *)0x20005161u)
 #define FLAG_C (*(volatile u8 *)0x20005162u)
+#define KEY_ARM (*(volatile u8 *)0x20005165u)
 
 #define ADC2_CR2 (*(volatile u32 *)0x40012808u)
 
@@ -79,20 +90,10 @@ extern const u8 font8x16[];
  *   0..3 magic "PWN1", 4 length (0 = disabled), 5..10 digits, 11 xor. */
 extern volatile u8 pin_blob[16];
 
-static u8 key_code(void)
+static void put_pixel(u16 c)
 {
-    static const u8 map_a[8] = { 10u, 11u, 12u, 13u, 1u, 2u, 3u, 14u };
-    static const u8 map_b[8] = {  4u,  5u,  6u,  0u, 7u, 8u, 9u, 15u };
-    static const u8 map_c[3] = { 18u, 19u, 20u };
-    u8 idx = SCAN();
-
-    if (FLAG_A == 1u)
-        return map_a[idx & 7u];
-    if (FLAG_B == 1u)
-        return map_b[idx & 7u];
-    if (FLAG_C == 1u)
-        return (idx < 3u) ? map_c[idx] : 0xFFu;
-    return 0xFFu;
+    BYTE((u8)(c >> 8));
+    BYTE((u8)c);
 }
 
 /* Solid rectangle, streamed straight to the panel (same sequence as the
@@ -105,54 +106,53 @@ static void fill_area(u16 y, u16 x, u16 w, u16 h, u16 color)
     SETWIN(y, x, (u16)(y + h - 1u), (u16)(x + w - 1u));
     CMD(0x2Cu);
     while (n != 0u) {
-        BYTE((u8)(color >> 8));
-        BYTE((u8)color);
+        put_pixel(color);
         n--;
     }
     GPIOC_BSRR = LCD_SEL;
 }
 
-/* 8x16 glyph cell: 16 rows x 8 columns, no buffer. */
-static void draw_cell(u16 y, u16 x, const u8 *rec, u16 fg, u16 bg)
+/* A whole string in one window: every pixel of the area is written, so no
+ * separate clear is needed and nothing blinks.  Glyphs are 8x16, one byte per
+ * column, bit 0 = top row (same layout as the stock font). */
+static void draw_text(u16 y, u16 x, const char *s, u16 fg, u16 bg)
 {
-    u8 r, c;
+    u8 n = 0u;
+    u8 i, c, r, half, sh;
+
+    while (s[n] != 0)
+        n++;
+    if (n == 0u)
+        return;
 
     GPIOC_BRR = LCD_SEL;
-    SETWIN(y, x, (u16)(y + 15u), (u16)(x + 7u));
+    SETWIN(y, x, (u16)(y + 15u), (u16)(x + (u16)n * 8u - 1u));
     CMD(0x2Cu);
-    for (r = 0u; r < 8u; r++) {
-        for (c = 0u; c < 8u; c++) {
-            u16 col = (((rec[c] >> r) & 1u) != 0u) ? fg : bg;
-            BYTE((u8)(col >> 8));
-            BYTE((u8)col);
-        }
-    }
-    for (r = 0u; r < 8u; r++) {
-        for (c = 0u; c < 8u; c++) {
-            u16 col = (((rec[8u + c] >> r) & 1u) != 0u) ? fg : bg;
-            BYTE((u8)(col >> 8));
-            BYTE((u8)col);
+
+    for (r = 0u; r < 16u; r++) {
+        half = (r < 8u) ? 0u : 8u;
+        sh = (u8)(r & 7u);
+        for (i = 0u; i < n; i++) {
+            u8 ch = (u8)s[i];
+            const u8 *rec;
+
+            if (ch < 0x20u || ch > 0x7Eu)
+                ch = 0x20u;
+            rec = &font8x16[(u16)(ch - 0x20u) * 16u + half];
+            for (c = 0u; c < 8u; c++)
+                put_pixel((((rec[c] >> sh) & 1u) != 0u) ? fg : bg);
         }
     }
     GPIOC_BSRR = LCD_SEL;
 }
 
-static void draw_text(u16 y, u16 x, const char *s, u16 fg, u16 bg)
-{
-    while (*s != 0) {
-        u8 c = (u8)*s++;
-        if (c >= 0x20u && c <= 0x7Eu)
-            draw_cell(y, x, &font8x16[(u16)(c - 0x20u) * 16u], fg, bg);
-        x = (u16)(x + 8u);
-    }
-}
-
+/* Repaint in place: each cell writes its own background, so there is no black
+ * gap between the old and the new row (that gap was the flicker). */
 static void draw_stars(u8 pos)
 {
     char st[7];
     u8 i;
 
-    fill_area(68u, 40u, 80u, 16u, C_BLACK);
     for (i = 0u; i < 6u; i++)
         st[i] = (i < pos) ? '*' : ' ';
     st[6] = 0;
@@ -167,20 +167,6 @@ static void draw_static(void)
     draw_text(108u, 22u, "ENTER PASSWORD", C_GREY, C_BLACK);
 }
 
-/* UP/DOWN on the lock screen: show the stock boot splash, then any key
- * brings the password prompt back (entered digits are kept). */
-static void show_bootscreen(void)
-{
-    u32 guard = 0u;
-
-    BLIT(0u, 0u, 128u, 160u, SPLASH, SPLASH_LEN);
-
-    while (key_code() == 0xFFu)
-        ;
-    while (key_code() != 0xFFu && guard < 4000000u)
-        guard++;
-}
-
 static void show_error(void)
 {
     draw_text(88u, 24u, "WRONG PASSWORD", C_RED, C_BLACK);
@@ -189,6 +175,58 @@ static void show_error(void)
 static void clear_error(void)
 {
     fill_area(88u, 24u, 112u, 16u, C_BLACK);
+}
+
+/* Pause between key polls: contact bounce must not produce two keys, and the
+ * ADC ladder needs more time than a spin loop gives it.  A few hundred
+ * microseconds to a couple of milliseconds, exact width does not matter. */
+static void pace(void)
+{
+    volatile u32 i;
+
+    for (i = 0u; i < 20000u; i++)
+        ;
+}
+
+static u8 key_code(void)
+{
+    static const u8 map_a[8] = { 10u, 11u, 12u, 13u, 1u, 2u, 3u, 14u };
+    static const u8 map_b[8] = {  4u,  5u,  6u,  0u, 7u, 8u, 9u, 15u };
+    static const u8 map_c[3] = { 18u, 19u, 20u };
+    u8 idx;
+
+    /* Consume the synthetic UP/DOWN repeat: with the byte cleared the scan
+     * below takes its normal path and reads the real key ladder. */
+    if (KEY_ARM == 1u)
+        KEY_ARM = 0u;
+
+    idx = SCAN();
+
+    if (FLAG_A == 1u)
+        return map_a[idx & 7u];
+    if (FLAG_B == 1u)
+        return map_b[idx & 7u];
+    if (FLAG_C == 1u)
+        return (idx < 3u) ? map_c[idx] : 0xFFu;
+    return 0xFFu;
+}
+
+/* UP/DOWN on the lock screen: show the stock boot splash, then any key brings
+ * the password prompt back (entered digits are kept).  Both waits are bounded
+ * so a stuck key line can never leave the screen on the splash forever. */
+static void show_bootscreen(void)
+{
+    u32 guard;
+
+    BLIT(0u, 0u, 128u, 160u, SPLASH, SPLASH_LEN);
+
+    guard = 0u;
+    while (key_code() == 0xFFu && guard < 4000000u)
+        guard++;
+
+    guard = 0u;
+    while (key_code() != 0xFFu && guard < 4000000u)
+        guard++;
 }
 
 void pin_gate(void)
@@ -212,12 +250,16 @@ void pin_gate(void)
 
     for (;;) {
         k = 0xFFu;
-        while (k == 0xFFu)
+        while (k == 0xFFu) {
+            pace();
             k = key_code();
+        }
 
         guard = 0u;
-        while (key_code() != 0xFFu && guard < 4000000u)
+        while (key_code() != 0xFFu && guard < 4000000u) {
             guard++;
+            pace();
+        }
 
         if (err != 0u) {
             clear_error();

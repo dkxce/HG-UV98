@@ -62,6 +62,8 @@ typedef void (*adcinit_fn)(void);
 
 #define KEY_CONFIRM 10u
 #define KEY_BACK    13u
+#define KEY_UP      11u
+#define KEY_DOWN    12u
 
 #define C_BLACK  0x0000u
 #define C_WHITE  0xFFFFu
@@ -165,6 +167,20 @@ static void draw_static(void)
     draw_text(108u, 22u, "ENTER PASSWORD", C_GREY, C_BLACK);
 }
 
+/* UP/DOWN on the lock screen: show the stock boot splash, then any key
+ * brings the password prompt back (entered digits are kept). */
+static void show_bootscreen(void)
+{
+    u32 guard = 0u;
+
+    BLIT(0u, 0u, 128u, 160u, SPLASH, SPLASH_LEN);
+
+    while (key_code() == 0xFFu)
+        ;
+    while (key_code() != 0xFFu && guard < 4000000u)
+        guard++;
+}
+
 static void show_error(void)
 {
     draw_text(88u, 24u, "WRONG PASSWORD", C_RED, C_BLACK);
@@ -208,7 +224,11 @@ void pin_gate(void)
             err = 0u;
         }
 
-        if (k <= 9u) {
+        if (k == KEY_UP || k == KEY_DOWN) {
+            show_bootscreen();
+            draw_static();
+            draw_stars(pos);
+        } else if (k <= 9u) {
             if (pos < 6u) {
                 buf[pos] = k;
                 pos++;
